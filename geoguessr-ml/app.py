@@ -37,7 +37,7 @@ def build(run):
     centers = np.load(run / "region_centers.npy"); k = len(centers)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     backbone = args.get("backbone", "resnet50")
-    net = M.build_model(k, args["head"], pretrained=False, backbone=backbone)
+    net = M.build_model(k, args["head"], pretrained=False, backbone=backbone, hidden=args.get("hidden", 512))
     net.load_state_dict(torch.load(run / "model.pt", map_location="cpu")); net.to(dev).eval()
     size, mean, std = M.backbone_info(backbone)
     tf = data.make_transform(False, size, mean, std)
