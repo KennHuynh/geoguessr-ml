@@ -54,6 +54,16 @@ python train.py --image-root data/osv5m/extracted/train --csv data/osv5m/train.c
   --select-by score --patience 6 --k 2500 --hidden 1024 --geo-smoothing-km 150 --knn 16 --out runs/r2_final
 ```
 
+## Round 3 options (country accuracy)
+| flag | what it does |
+|---|---|
+| `--country-epochs N` (`--country-hidden`) | dedicated country classifier on the cached features, blended with the region model's country marginal (weight chosen on val). Reports `country_accuracy_marg`, `_head`, `_blend` |
+| `--backbone streetclip+siglip-so400m` | concatenate frozen features of several backbones (also `dinov2-l`); needs `--cache-features --ft-epochs 0`. Each part is cached separately, so StreetCLIP features are reused |
+
+`country_accuracy` is still the old definition (country of the argmax region), so it stays comparable with earlier runs.
+More shards: `python scripts/download_subset.py --out data/osv5m_extra --train-shards 4 5`; the zips in
+`data/osv5m_extra/images/train/` can be deleted after extraction.
+
 ## Notes
 - K-means is fit on the training split only and run on 3-D unit vectors so longitude wrap-around doesn't break it.
 - No horizontal-flip augmentation on purpose (flipping swaps the driving side).
