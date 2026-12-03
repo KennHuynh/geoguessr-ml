@@ -22,6 +22,9 @@ python train.py --image-root data/osv5m/extracted/train --csv data/osv5m/train.c
   --backbone streetclip --cache-features --head-epochs 30 --ft-epochs 3 --lr 1e-3 --ft-lr 1e-5 --batch-size 32 \
   --geo-smoothing-km 150 --sched cosine --strong-aug --tta --select-by score --patience 4 --out runs/v2_streetclip_k250_100k
 ```
+On Windows/PowerShell, after StreetCLIP has downloaded once, set `$env:USE_HUB_KERNELS="NO"; $env:HF_HUB_OFFLINE="1"` first:
+transformers 5 otherwise queries the Hub every epoch and can hit its anonymous rate limit (HTTP 429).
+
 Compare with `runs/k250_100k` (same images, same split, same regions since `--max-images/--k/--seed` match).
 Compare on `median_km`, `geoguessr_score`, `within_*km` and `country_accuracy`; `refined_*` use the
 min-expected-distance guess. Every new flag is off by default, so the old commands above still give the old results.
