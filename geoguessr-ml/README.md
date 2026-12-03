@@ -60,6 +60,12 @@ python train.py --image-root data/osv5m/extracted/train --csv data/osv5m/train.c
 | `--country-epochs N` (`--country-hidden`) | dedicated country classifier on the cached features, blended with the region model's country marginal (weight chosen on val). Reports `country_accuracy_marg`, `_head`, `_blend` |
 | `--backbone streetclip+siglip-so400m` | concatenate frozen features of several backbones (also `dinov2-l`); needs `--cache-features --ft-epochs 0`. Each part is cached separately, so StreetCLIP features are reused |
 
+Round 3 result (same val/test, chosen on val): StreetCLIP+SigLIP fusion, ~241k extra photos (shards 2-7),
+`--country-epochs 30 --country-hidden 2048` gives country accuracy 85.6% (blend; was 81.2%), median 166 km (was 180),
+within 750 km 89%, GeoGuessr score ~4096. Each lever (country head, SigLIP, 3x extra data) was worth about +2 points.
+Cost: ~3 h on an RTX 4070-class GPU (SigLIP embeds ~65 img/s), ~10 GB more images, ~2.8 GB caches, 2.9 GB model.pt.
+`app.py` shows the region's country (83.1% for this model); the 85.6% blend uses `country_head.pt`.
+
 `country_accuracy` is still the old definition (country of the argmax region), so it stays comparable with earlier runs.
 More shards: `python scripts/download_subset.py --out data/osv5m_extra --train-shards 4 5`; the zips in
 `data/osv5m_extra/images/train/` can be deleted after extraction.
