@@ -25,8 +25,9 @@ def main():
     ap.add_argument("--no-pretrained", action="store_true"); ap.add_argument("--no-aug", action="store_true"); ap.add_argument("--unfreeze-from", choices=["layer4", "layer3"], default="layer4"); ap.add_argument("--label-smoothing", type=float, default=0.0); ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--out", default="runs/exp"); ap.add_argument("--seed", type=int, default=0)
     # ---- accuracy improvements (all off by default so old commands reproduce old results) ----
-    ap.add_argument("--backbone", choices=M.BACKBONES, default="resnet50",
-                    help="streetclip / clip-l14 / clip-b16 = CLIP vision transformers (needs `pip install transformers`)")
+    ap.add_argument("--backbone", type=M.check_backbone, default="resnet50",
+                    help=f"one of {M.BACKBONES}, or several joined with + (e.g. streetclip+siglip-so400m: concatenated "
+                         "frozen features, needs --cache-features --ft-epochs 0). Non-ResNet ones need `pip install transformers`")
     ap.add_argument("--clip-blocks", type=int, default=4, help="CLIP fine-tuning: number of top transformer blocks to unfreeze")
     ap.add_argument("--ft-lr", type=float, default=None, help="backbone LR during fine-tuning (default lr/100)")
     ap.add_argument("--cache-features", action="store_true",
@@ -57,7 +58,14 @@ def main():
     ap.add_argument("--knn-cells", type=int, default=5)
     ap.add_argument("--knn-temp", type=float, default=0.05, help="softmax temperature on cosine similarity for neighbour weights")
     ap.add_argument("--no-checkpoints", action="store_true", help="don't write .pt files (CLIP ones are 1.2 GB) - for sweeps")
+    # ---- round 3: country accuracy ----
+    ap.add_argument("--country-epochs", type=int, default=0,
+                    help="train a dedicated country classifier on the cached features (needs --cache-features) and blend "
+                         "it with the region model's country probabilities; blend weight picked on val. 0 = off")
+    ap.add_argument("--country-hidden", type=int, default=1024)
     a = ap.parse_args()
+    if "+" in a.backbone and (not a.cache_features or a.ft_epochs > 0):
+        ap.error("a combined backbone needs --cache-features and --ft-epochs 0")
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -80,11 +88,17 @@ def main():
     np.save(out / "region_centers.npy", np.stack([reg.center_lat, reg.center_lon], 1))
     # region -> most common country (for country-level accuracy)
     region_country = pd.Series(tr.country.values).groupby(ytr).agg(lambda s: s.mode().iat[0]).reindex(range(k)).fillna("?").values
+    countries = np.array(sorted(tr.country.astype(str).unique()))
+    c_index = {c: i for i, c in enumerate(countries)}
+    cidx = lambda d: np.array([c_index.get(str(c), -1) for c in d.country.values])
+    rc_dist = np.zeros((k, len(countries)), np.float32)
+    np.add.at(rc_dist, (ytr, cidx(tr)), 1); rc_dist /= rc_dist.sum(1, keepdims=True).clip(1)
+    last_probs = {}
     center_dist = metrics.center_distances(reg.center_lat, reg.center_lon)
     c_lat = torch.tensor(np.radians(reg.center_lat), dtype=torch.float32, device=dev)
     c_lon = torch.tensor(np.radians(reg.center_lon), dtype=torch.float32, device=dev)
 
-    size, mean, std = M.backbone_info(a.backbone)
+    size, mean, std = M.backbone_info(M.parts(a.backbone)[0])
     tf_train = data.make_transform(not a.no_aug, size, mean, std, strong=a.strong_aug)
     tf_eval = data.make_transform(False, size, mean, std)
     mk = lambda d, y, train, tf, bs=a.batch_size: DataLoader(data.GeoDataset(d, y, train, tf), bs, shuffle=train,
@@ -174,6 +188,9 @@ def main():
                 probs.append(p.cpu().numpy())
         probs = np.concatenate(probs); pred = probs.argmax(1)
         r, cm = metrics.report(yte, pred, te.latitude.values, te.longitude.values, reg, region_country, te.country.values)
+        # country by summing region probabilities: p(country) = sum_r p(r) * share of country in region r (train)
+        r["country_accuracy_marg"] = float((countries[(probs @ rc_dist).argmax(1)] == te.country.values).mean())
+        last_probs["test"] = probs
         ref = metrics.min_expected_distance_guess(probs, center_dist, a.refine_topn)
         r2, _ = metrics.report(yte, pred, te.latitude.values, te.longitude.values, reg, guess=ref)
         r.update({f"refined_{key}": r2[key] for key in r2 if key.endswith("km") or key == "geoguessr_score"})
@@ -215,23 +232,71 @@ def main():
     def embed(d, y, split, tta=False):
         """Frozen-backbone embeddings for a split, cached on disk (reused across --k / head experiments).
         tta=True -> (n, 6, dim) embeddings of the 6 test-time views."""
-        f = Path(a.cache_dir) / f"{a.backbone}_n{a.max_images}_s{a.seed}_{split}{'_tta' if tta else ''}.pt"
+        names = M.parts(a.backbone)
+        mods = list(net["backbone"].parts) if len(names) > 1 else [net["backbone"]]
+        return torch.cat([embed_one(nm, mod, d, y, split, tta) for nm, mod in zip(names, mods)], -1)
+
+    @torch.no_grad()
+    def embed_one(name, bb, d, y, split, tta):
+        f = Path(a.cache_dir) / f"{name}_n{a.max_images}_s{a.seed}_{split}{'_tta' if tta else ''}.pt"
         if f.exists():
             feats = torch.load(f)
             if len(feats) == len(d): return feats
         set_mode(False); feats = []
         t = time.time()
-        tf = data.make_tta_transform(size, mean, std) if tta else tf_eval
+        sz, mu, sd = M.backbone_info(name)
+        tf = data.make_tta_transform(sz, mu, sd) if tta else data.make_transform(False, sz, mu, sd)
         for x, *_ in mk(d, y, False, tf, max(1, a.batch_size // 3) if tta else a.batch_size * 2):
             x = x.to(dev)
             with torch.autocast(dev, enabled=dev == "cuda"):
                 if tta:
-                    b, v = x.shape[:2]; feats.append(net["backbone"](x.flatten(0, 1)).float().view(b, v, -1).cpu())
+                    b, v = x.shape[:2]; feats.append(bb(x.flatten(0, 1)).float().view(b, v, -1).cpu())
                 else:
-                    feats.append(net["backbone"](x).float().cpu())
+                    feats.append(bb(x).float().cpu())
         feats = torch.cat(feats); f.parent.mkdir(parents=True, exist_ok=True); torch.save(feats, f)
-        print(f"embedded {split}: {tuple(feats.shape)} in {time.time()-t:.0f}s -> {f}", flush=True)
+        print(f"embedded {name} {split}: {tuple(feats.shape)} in {time.time()-t:.0f}s -> {f}", flush=True)
         return feats
+
+    def country_stage(train_emb, val_emb, test_feats):
+        """Dedicated country classifier on frozen features, blended with the region model's country marginal.
+        The blend weight is picked on the validation split."""
+        C = len(countries); ctr, cva = cidx(tr), cidx(va)
+        ch = nn.Sequential(nn.Linear(train_emb.shape[1], a.country_hidden), nn.ReLU(), nn.Dropout(0.3),
+                           nn.Linear(a.country_hidden, C)).to(dev)
+        dl = DataLoader(TensorDataset(train_emb, torch.as_tensor(ctr).long()), 512, shuffle=True)
+        opt = torch.optim.AdamW(ch.parameters(), a.lr, weight_decay=0.01)
+        total = a.country_epochs * len(dl)
+        sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda s_: 0.5 * (1 + math.cos(math.pi * s_ / total)))
+        def probs_of(model, feats):
+            model.eval(); out = []
+            with torch.no_grad():
+                for i in range(0, len(feats), 2048):
+                    f = feats[i:i + 2048].to(dev)
+                    if f.dim() == 2: f = f[:, None]
+                    b, v = f.shape[:2]
+                    out.append(model(f.flatten(0, 1)).float().softmax(1).view(b, v, -1).mean(1).cpu().numpy())
+            return np.concatenate(out)
+        best_c = (-1, None)
+        for ep in range(a.country_epochs):
+            ch.train()
+            for x, yc in dl:
+                x, yc = x.to(dev), yc.to(dev)
+                loss = F.cross_entropy(ch(x).float(), yc, label_smoothing=0.1)
+                opt.zero_grad(); loss.backward(); opt.step(); sch.step()
+            acc = float((probs_of(ch, val_emb).argmax(1) == cva).mean())
+            print(f"[country] ep{ep} val acc {acc:.4f}", flush=True)
+            if acc > best_c[0]: best_c = (acc, {k_: v.detach().clone() for k_, v in ch.state_dict().items()})
+        ch.load_state_dict(best_c[1])
+        if not a.no_checkpoints:
+            torch.save({"state_dict": ch.state_dict(), "countries": list(countries)}, out / "country_head.pt")
+        va_marg, te_marg = probs_of(net["head"], val_emb) @ rc_dist, last_probs["test"] @ rc_dist
+        va_head, te_head = probs_of(ch, val_emb), probs_of(ch, test_feats)
+        best_w = max(np.linspace(0, 1, 11), key=lambda w: ((w * va_head + (1 - w) * va_marg).argmax(1) == cva).mean())
+        acc = lambda p: float((countries[p.argmax(1)] == te.country.values).mean())
+        r = {"country_accuracy_head": acc(te_head), "country_accuracy_blend": acc(best_w * te_head + (1 - best_w) * te_marg),
+             "country_blend_weight": float(best_w), "country_val_accuracy_head": best_c[0]}
+        print("country:", r, flush=True)
+        return r
 
     res, cms = {}, {}
     M.freeze_backbone(net)
@@ -240,7 +305,8 @@ def main():
         train_emb = embed(tr.iloc[:n_main], ytr[:n_main], "train")
         if len(ex):
             train_emb = torch.cat([train_emb, embed(ex, ytr[n_main:], f"extra{len(ex)}_{Path(a.extra_image_root).name}")])
-        ftr, fva = tds(tr, ytr, train_emb), tds(va, yva, embed(va, yva, "val"))
+        val_emb = embed(va, yva, "val")
+        ftr, fva = tds(tr, ytr, train_emb), tds(va, yva, val_emb)
         test_feats = embed(te, yte, "test", tta=a.tta)
         if test_feats.dim() == 2: test_feats = test_feats[:, None]
         bs = max(256, a.batch_size)
@@ -251,8 +317,10 @@ def main():
     opt, sched = make_opt([{"params": net["head"].parameters(), "lr": a.lr}], a.head_epochs, len(h_tr))
     phase("extract", a.head_epochs, opt, sched, h_tr, h_va, head_fn)
     net.load_state_dict(best[1]); save = lambda name: a.no_checkpoints or torch.save(net.state_dict(), out / name)
-    save("model_extract.pt")
+    if a.ft_epochs > 0: save("model_extract.pt")   # with --ft-epochs 0 it would be a duplicate of model.pt
     res["extract"], cms["extract"] = test_eval(test_feats)          # test result for feature extraction alone
+    if a.country_epochs > 0 and a.cache_features:
+        res["extract"].update(country_stage(train_emb, val_emb, test_feats))
     if a.ft_epochs > 0:
         best = (-1e18, None)
         bb_params = M.unfreeze_top(net, a.unfreeze_from, a.clip_blocks)
