@@ -43,6 +43,20 @@ def main():
     ap.add_argument("--select-by", choices=["loss", "score"], default="loss",
                     help="early stopping / best checkpoint on val loss (old) or val GeoGuessr score")
     ap.add_argument("--refine-topn", type=int, default=10, help="candidates for the min-expected-distance guess")
+    # ---- round 2 ----
+    ap.add_argument("--hidden", type=int, default=512, help="MLP head hidden width (raise for large --k)")
+    ap.add_argument("--extra-image-root", default=None,
+                    help="more images used for TRAINING ONLY (e.g. extra OSV-5M shards in a separate folder). The val/test "
+                         "split is unchanged; extra photos in any 1-degree tile that holds a val/test photo are dropped")
+    ap.add_argument("--extra-csv", default=None, help="metadata for --extra-image-root (default: --csv)")
+    ap.add_argument("--extra-max-images", type=int, default=None)
+    ap.add_argument("--knn", type=int, default=0,
+                    help="retrieval refinement (needs --cache-features): among training photos in the top --knn-cells "
+                         "predicted regions, take the K most similar embeddings and guess the GPS point of the one with the "
+                         "most similar-and-nearby neighbours, instead of a region centre. 0 = off")
+    ap.add_argument("--knn-cells", type=int, default=5)
+    ap.add_argument("--knn-temp", type=float, default=0.05, help="softmax temperature on cosine similarity for neighbour weights")
+    ap.add_argument("--no-checkpoints", action="store_true", help="don't write .pt files (CLIP ones are 1.2 GB) - for sweeps")
     a = ap.parse_args()
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -50,6 +64,15 @@ def main():
 
     df = data.build_index(a.image_root, a.csv, a.max_images, a.seed)
     tr, va, te = data.split_by_location(df, seed=a.seed)
+    if a.extra_image_root:   # extra TRAINING photos; keep val/test untouched and leak-free
+        tile = lambda d: np.floor(d.latitude).astype(int).astype(str) + "_" + np.floor(d.longitude).astype(int).astype(str)
+        ex = data.build_index(a.extra_image_root, a.extra_csv or a.csv, a.extra_max_images, a.seed)
+        n0 = len(ex); held = set(tile(va)) | set(tile(te))
+        ex = ex[~ex.id.isin(df.id) & ~tile(ex).isin(held)].reset_index(drop=True)
+        print(f"extra training images: {len(ex)} of {n0} kept (rest share a tile with val/test or are duplicates)")
+    else:
+        ex = df.iloc[:0]
+    n_main = len(tr); tr = pd.concat([tr, ex], ignore_index=True)
     print(f"images: train {len(tr)}  val {len(va)}  test {len(te)}")
     k = min(a.k, len(tr) // 5)
     reg = regions.Regions(k, a.seed).fit(tr.latitude.values, tr.longitude.values)
@@ -71,7 +94,7 @@ def main():
     lte = mk(te, yte, False, data.make_tta_transform(size, mean, std) if a.tta else tf_eval,
              max(1, a.batch_size // 6) if a.tta else a.batch_size)
 
-    net = M.build_model(k, a.head, not a.no_pretrained, a.backbone).to(dev)
+    net = M.build_model(k, a.head, not a.no_pretrained, a.backbone, a.hidden).to(dev)
     scaler = torch.amp.GradScaler(enabled=dev == "cuda")
 
     def dist_km(lat, lon):  # (B,) true coords in degrees -> (B, k) haversine distance to every centre
@@ -131,9 +154,15 @@ def main():
                 bad += 1
                 if bad >= a.patience: print("early stopping"); break   # early stopping on validation metric
 
-    def test_eval():
+    def test_eval(feats=None):
+        """feats: cached test embeddings (n, views, d) -> evaluate the head only (frozen backbone)."""
         set_mode(False); probs = []
         with torch.no_grad():
+          if feats is not None:
+            for i in range(0, len(feats), 1024):
+                f = feats[i:i + 1024].to(dev); b, v = f.shape[:2]
+                probs.append(net["head"](f.flatten(0, 1)).float().softmax(1).view(b, v, -1).mean(1).cpu().numpy())
+          else:
             for x, *_ in lte:
                 x = x.to(dev)
                 with torch.autocast(dev, enabled=dev == "cuda"):
@@ -148,20 +177,58 @@ def main():
         ref = metrics.min_expected_distance_guess(probs, center_dist, a.refine_topn)
         r2, _ = metrics.report(yte, pred, te.latitude.values, te.longitude.values, reg, guess=ref)
         r.update({f"refined_{key}": r2[key] for key in r2 if key.endswith("km") or key == "geoguessr_score"})
+        if feats is not None and a.knn > 0:
+            glat, glon = knn_guess(feats.mean(1), probs)
+            r3, _ = metrics.report(yte, pred, te.latitude.values, te.longitude.values, reg, guess_latlon=(glat, glon))
+            r.update({f"knn_{key}": r3[key] for key in r3 if key.endswith("km") or key == "geoguessr_score"})
         return r, cm
 
     @torch.no_grad()
-    def embed(d, y, split):
-        """Frozen-backbone embeddings for a split, cached on disk (reused across --k / head experiments)."""
-        f = Path(a.cache_dir) / f"{a.backbone}_n{a.max_images}_s{a.seed}_{split}.pt"
+    def knn_guess(test_emb, probs):
+        """Retrieval refinement inside the predicted regions (cf. PIGEON / OSV-5M baselines)."""
+        T = F.normalize(train_emb.to(dev).half(), dim=1)
+        tcell = torch.as_tensor(ytr, device=dev).long()
+        tlat = torch.tensor(tr.latitude.values, device=dev, dtype=torch.float32)
+        tlon = torch.tensor(tr.longitude.values, device=dev, dtype=torch.float32)
+        P = torch.as_tensor(probs, device=dev)
+        out_lat, out_lon = [], []
+        for i in range(0, len(test_emb), 256):
+            q = F.normalize(test_emb[i:i + 256].to(dev).half(), dim=1)
+            sim = (q @ T.T).float()                                         # (b, Ntrain)
+            allowed = torch.zeros(len(q), k, dtype=torch.bool, device=dev)
+            allowed.scatter_(1, P[i:i + 256].topk(min(a.knn_cells, k), 1).indices, True)
+            sim = sim.masked_fill(~allowed[:, tcell], float("-inf"))
+            s, idx = sim.topk(min(a.knn, sim.shape[1]), 1)                   # (b, K)
+            valid = torch.isfinite(s)
+            w = torch.softmax(s / a.knn_temp, 1) * valid
+            la, lo = torch.deg2rad(tlat[idx]), torch.deg2rad(tlon[idx])      # (b, K)
+            h = (torch.sin((la[:, :, None] - la[:, None, :]) / 2) ** 2 + torch.cos(la[:, :, None]) * torch.cos(la[:, None, :])
+                 * torch.sin((lo[:, :, None] - lo[:, None, :]) / 2) ** 2)
+            d = 2 * 6371.0 * torch.asin(torch.sqrt(h.clamp(0, 1)))           # (b, K, K) neighbour-to-neighbour km
+            cost = (w[:, :, None] * d).sum(1).masked_fill(~valid, float("inf"))  # weighted distance to the others
+            j = cost.argmin(1)
+            out_lat.append(tlat[idx.gather(1, j[:, None])[:, 0]].cpu().numpy())
+            out_lon.append(tlon[idx.gather(1, j[:, None])[:, 0]].cpu().numpy())
+        return np.concatenate(out_lat), np.concatenate(out_lon)
+
+    @torch.no_grad()
+    def embed(d, y, split, tta=False):
+        """Frozen-backbone embeddings for a split, cached on disk (reused across --k / head experiments).
+        tta=True -> (n, 6, dim) embeddings of the 6 test-time views."""
+        f = Path(a.cache_dir) / f"{a.backbone}_n{a.max_images}_s{a.seed}_{split}{'_tta' if tta else ''}.pt"
         if f.exists():
             feats = torch.load(f)
             if len(feats) == len(d): return feats
         set_mode(False); feats = []
         t = time.time()
-        for x, *_ in mk(d, y, False, tf_eval, a.batch_size * 2):
+        tf = data.make_tta_transform(size, mean, std) if tta else tf_eval
+        for x, *_ in mk(d, y, False, tf, max(1, a.batch_size // 3) if tta else a.batch_size * 2):
+            x = x.to(dev)
             with torch.autocast(dev, enabled=dev == "cuda"):
-                feats.append(net["backbone"](x.to(dev)).float().cpu())
+                if tta:
+                    b, v = x.shape[:2]; feats.append(net["backbone"](x.flatten(0, 1)).float().view(b, v, -1).cpu())
+                else:
+                    feats.append(net["backbone"](x).float().cpu())
         feats = torch.cat(feats); f.parent.mkdir(parents=True, exist_ok=True); torch.save(feats, f)
         print(f"embedded {split}: {tuple(feats.shape)} in {time.time()-t:.0f}s -> {f}", flush=True)
         return feats
@@ -170,16 +237,22 @@ def main():
     M.freeze_backbone(net)
     if a.cache_features:
         tds = lambda d, y, feats: TensorDataset(feats, torch.as_tensor(y).long(), torch.tensor(d.latitude.values), torch.tensor(d.longitude.values))
-        ftr, fva = tds(tr, ytr, embed(tr, ytr, "train")), tds(va, yva, embed(va, yva, "val"))
+        train_emb = embed(tr.iloc[:n_main], ytr[:n_main], "train")
+        if len(ex):
+            train_emb = torch.cat([train_emb, embed(ex, ytr[n_main:], f"extra{len(ex)}_{Path(a.extra_image_root).name}")])
+        ftr, fva = tds(tr, ytr, train_emb), tds(va, yva, embed(va, yva, "val"))
+        test_feats = embed(te, yte, "test", tta=a.tta)
+        if test_feats.dim() == 2: test_feats = test_feats[:, None]
         bs = max(256, a.batch_size)
         h_tr, h_va = DataLoader(ftr, bs, shuffle=True), DataLoader(fva, bs)
         head_fn = lambda x: net["head"](x)
     else:
-        h_tr, h_va, head_fn = ltr, lva, lambda x: M.forward(net, x)
+        h_tr, h_va, head_fn, test_feats = ltr, lva, lambda x: M.forward(net, x), None
     opt, sched = make_opt([{"params": net["head"].parameters(), "lr": a.lr}], a.head_epochs, len(h_tr))
     phase("extract", a.head_epochs, opt, sched, h_tr, h_va, head_fn)
-    net.load_state_dict(best[1]); torch.save(net.state_dict(), out / "model_extract.pt")
-    res["extract"], cms["extract"] = test_eval()          # test result for feature extraction alone
+    net.load_state_dict(best[1]); save = lambda name: a.no_checkpoints or torch.save(net.state_dict(), out / name)
+    save("model_extract.pt")
+    res["extract"], cms["extract"] = test_eval(test_feats)          # test result for feature extraction alone
     if a.ft_epochs > 0:
         best = (-1e18, None)
         bb_params = M.unfreeze_top(net, a.unfreeze_from, a.clip_blocks)
@@ -187,10 +260,10 @@ def main():
                   {"params": net["head"].parameters(), "lr": a.lr / 10}]
         opt, sched = make_opt(groups, a.ft_epochs, len(ltr))
         phase("finetune", a.ft_epochs, opt, sched, ltr, lva, lambda x: M.forward(net, x))
-        net.load_state_dict(best[1]); torch.save(net.state_dict(), out / "model_finetune.pt")
+        net.load_state_dict(best[1]); save("model_finetune.pt")
         res["finetune"], cms["finetune"] = test_eval()    # test result after fine-tuning
     final = "finetune" if a.ft_epochs > 0 else "extract"
-    torch.save(torch.load(out / f"model_{final}.pt"), out / "model.pt")
+    save("model.pt")   # net already holds the final phase's best weights
     # baseline: always guess the most common training region
     maj = np.full_like(yte, np.bincount(ytr).argmax())
     base, _ = metrics.report(yte, maj, te.latitude.values, te.longitude.values, reg)

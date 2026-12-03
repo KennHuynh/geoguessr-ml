@@ -43,6 +43,17 @@ min-expected-distance guess. Every new flag is off by default, so the old comman
 | `--tta` | average predictions over 6 views at test time |
 | `--select-by score` | keep the checkpoint with the best val GeoGuessr score instead of val loss |
 
+Round 2 result (same val/test as above, chosen by validation score): `--k 2500 --hidden 1024 --geo-smoothing-km 150
+--knn 16` plus ~80k extra training photos from shards 2-3 gives median 180 km (was 242), country accuracy 81% (was 76%),
+within 200 km 53% (was 39%), GeoGuessr score ~3995 (was 3820). Finer regions were the largest gain, extra data the next;
+kNN refinement matters at k=250 (-25 km) but adds little at k=2500.
+```
+python train.py --image-root data/osv5m/extracted/train --csv data/osv5m/train.csv --max-images 100000 \
+  --extra-image-root data/osv5m_extra/extracted/train --extra-csv data/osv5m_extra/train.csv \
+  --backbone streetclip --cache-features --ft-epochs 0 --head-epochs 30 --lr 1e-3 --sched cosine --tta \
+  --select-by score --patience 6 --k 2500 --hidden 1024 --geo-smoothing-km 150 --knn 16 --out runs/r2_final
+```
+
 ## Notes
 - K-means is fit on the training split only and run on 3-D unit vectors so longitude wrap-around doesn't break it.
 - No horizontal-flip augmentation on purpose (flipping swaps the driving side).
