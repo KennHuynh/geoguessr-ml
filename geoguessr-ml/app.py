@@ -39,8 +39,10 @@ def build(run):
     backbone = args.get("backbone", "resnet50")
     net = M.build_model(k, args["head"], pretrained=False, backbone=backbone, hidden=args.get("hidden", 512))
     net.load_state_dict(torch.load(run / "model.pt", map_location="cpu")); net.to(dev).eval()
-    size, mean, std = M.backbone_info(backbone)
-    tf = data.make_transform(False, size, mean, std)
+    tfs = [data.make_transform(False, *M.backbone_info(b)) for b in M.parts(backbone)]
+    def prep(img):   # one tensor per backbone (combined backbones each get their own size / normalisation)
+        xs = [t(img.convert("RGB")).unsqueeze(0).to(dev) for t in tfs]
+        return xs if len(xs) > 1 else xs[0]
 
     # rebuild the SAME location-based split (same seed) so the game only uses held-out test photos
     df = data.build_index(args["image_root"], args["csv"], args["max_images"], args["seed"])
@@ -52,7 +54,7 @@ def build(run):
 
     def top5(img):
         with torch.no_grad():
-            p = M.forward(net, tf(img.convert("RGB")).unsqueeze(0).to(dev)).softmax(1)[0].cpu().numpy()
+            p = M.forward(net, prep(img)).softmax(1)[0].cpu().numpy()
         o = p.argsort()[::-1][:5]
         return o, p[o]
 
@@ -60,7 +62,7 @@ def build(run):
         """Top-5 regions on a map + Grad-CAM heatmap for the chosen guess (class activation heatmap, Lecture 9)."""
         if img is None:
             return None, None, None
-        x = tf(img.convert("RGB")).unsqueeze(0).to(dev)
+        x = prep(img)
         if backbone != "resnet50":   # Grad-CAM below hooks ResNet's layer4; CLIP runs get the map + table only
             o, p = top5(img)
             rows = [[r, rcountry[c], round(float(centers[c][0]), 2), round(float(centers[c][1]), 2), round(100 * float(q), 1)]
