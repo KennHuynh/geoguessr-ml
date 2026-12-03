@@ -19,11 +19,15 @@ Start with `--max-images 20000`, then scale to 50-100k. Pipeline smoke test with
 `pip install transformers` (in requirements.txt), then:
 ```
 python train.py --image-root data/osv5m/extracted/train --csv data/osv5m/train.csv --max-images 100000 --k 250 \
-  --backbone streetclip --cache-features --head-epochs 30 --ft-epochs 3 --lr 1e-3 --ft-lr 1e-5 --batch-size 32 \
+  --backbone streetclip --cache-features --head-epochs 30 --ft-epochs 0 --lr 1e-3 --batch-size 32 \
   --geo-smoothing-km 150 --sched cosine --strong-aug --tta --select-by score --patience 4 --out runs/v2_streetclip_k250_100k
 ```
 On Windows/PowerShell, after StreetCLIP has downloaded once, set `$env:USE_HUB_KERNELS="NO"; $env:HF_HUB_OFFLINE="1"` first:
 transformers 5 otherwise queries the Hub every epoch and can hit its anonymous rate limit (HTTP 429).
+
+Result on the 100k set (same split and regions as `runs/k250_100k`): median error 737 km -> 242 km,
+country accuracy 50% -> 76%, within 750 km 50% -> 85%, GeoGuessr score 2520 -> 3820. Fine-tuning StreetCLIP
+(`--ft-epochs 3 --ft-lr 1e-5`) gave no further gain (245 vs 242 km) for 60% of the run time, so it is off above.
 
 Compare with `runs/k250_100k` (same images, same split, same regions since `--max-images/--k/--seed` match).
 Compare on `median_km`, `geoguessr_score`, `within_*km` and `country_accuracy`; `refined_*` use the
