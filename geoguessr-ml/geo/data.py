@@ -29,16 +29,32 @@ def split_by_location(df, val=0.1, test=0.1, seed=0):
     tr, va = next(gss2.split(df.iloc[trval], groups=groups[trval]))
     return df.iloc[trval[tr]].reset_index(drop=True), df.iloc[trval[va]].reset_index(drop=True), df.iloc[te].reset_index(drop=True)
 
-def make_transform(train, size=224):
+def make_transform(train, size=224, mean=MEAN, std=STD, strong=False):
     # NOTE: no horizontal flip -- flipping a photo swaps the driving side, which is a real label cue.
     if train:
+        if strong:  # wider crops/aspect + mild blur/rotation; still no flip and no grayscale (colour = soil/vegetation cue)
+            return T.Compose([T.RandomResizedCrop(size, scale=(0.5, 1.0), ratio=(0.75, 1.6)),
+                              T.ColorJitter(0.3, 0.3, 0.3, 0.03), T.RandomRotation(5),
+                              T.RandomApply([T.GaussianBlur(5, (0.1, 1.5))], p=0.2),
+                              T.ToTensor(), T.Normalize(mean, std)])
         return T.Compose([T.RandomResizedCrop(size, scale=(0.7, 1.0)), T.ColorJitter(0.2, 0.2, 0.2),
-                          T.ToTensor(), T.Normalize(MEAN, STD)])
-    return T.Compose([T.Resize((size, size)), T.ToTensor(), T.Normalize(MEAN, STD)])
+                          T.ToTensor(), T.Normalize(mean, std)])
+    return T.Compose([T.Resize((size, size)), T.ToTensor(), T.Normalize(mean, std)])
+
+def make_tta_transform(size=224, mean=MEAN, std=STD):
+    """Test-time augmentation: the full (squashed) image + 5 crops (corners + centre) at ~85% scale.
+    Returns a (6, 3, size, size) tensor; predictions are averaged over the views. No flips (driving side)."""
+    norm = T.Compose([T.ToTensor(), T.Normalize(mean, std)])
+    full, big = T.Resize((size, size)), T.Resize((int(size / 0.85), int(size / 0.85)))
+    five = T.FiveCrop(size)
+    return lambda im: torch.stack([norm(full(im))] + [norm(c) for c in five(big(im))])
 
 class GeoDataset(Dataset):
-    def __init__(self, df, labels, train):
-        self.paths, self.labels, self.tf = df.path.tolist(), np.asarray(labels), make_transform(train)
+    """Yields (image, region label, true lat, true lon). `tf` overrides the default transform."""
+    def __init__(self, df, labels, train, tf=None):
+        self.paths, self.labels = df.path.tolist(), np.asarray(labels)
+        self.lat = df.latitude.values.astype(np.float32); self.lon = df.longitude.values.astype(np.float32)
+        self.tf = tf or make_transform(train)
     def __len__(self): return len(self.paths)
     def __getitem__(self, i):
-        return self.tf(Image.open(self.paths[i]).convert("RGB")), int(self.labels[i])
+        return self.tf(Image.open(self.paths[i]).convert("RGB")), int(self.labels[i]), self.lat[i], self.lon[i]

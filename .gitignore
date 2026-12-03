@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+data/
+cache/
+# new model checkpoints (CLIP ViT-L ones are >1 GB, over GitHub's file limit); results.json etc. stay tracked
+**/runs/**/*.pt
