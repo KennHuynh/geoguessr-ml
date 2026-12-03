@@ -36,9 +36,11 @@ def build(run):
     res = json.load(open(run / "results.json")); args = res["args"]
     centers = np.load(run / "region_centers.npy"); k = len(centers)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    net = M.build_model(k, args["head"], pretrained=False)
+    backbone = args.get("backbone", "resnet50")
+    net = M.build_model(k, args["head"], pretrained=False, backbone=backbone)
     net.load_state_dict(torch.load(run / "model.pt", map_location="cpu")); net.to(dev).eval()
-    tf = data.make_transform(False)
+    size, mean, std = M.backbone_info(backbone)
+    tf = data.make_transform(False, size, mean, std)
 
     # rebuild the SAME location-based split (same seed) so the game only uses held-out test photos
     df = data.build_index(args["image_root"], args["csv"], args["max_images"], args["seed"])
@@ -59,6 +61,14 @@ def build(run):
         if img is None:
             return None, None, None
         x = tf(img.convert("RGB")).unsqueeze(0).to(dev)
+        if backbone != "resnet50":   # Grad-CAM below hooks ResNet's layer4; CLIP runs get the map + table only
+            o, p = top5(img)
+            rows = [[r, rcountry[c], round(float(centers[c][0]), 2), round(float(centers[c][1]), 2), round(100 * float(q), 1)]
+                    for r, (c, q) in enumerate(zip(o, p), 1)]
+            marks = [dict(lat=centers[c][0], lon=centers[c][1], name=f"#{r}: {rcountry[c]} ({100*q:.1f}%)", text=str(r),
+                          size=10 + 60 * float(q) ** 0.5, color="#d1495b" if r == 1 else "#1f6fb2")
+                     for r, (c, q) in enumerate(zip(o, p), 1)]
+            return world_map(marks), rows, None
         cache = {}
         def hook(m, i, o):
             cache["a"] = o; o.register_hook(lambda g: cache.__setitem__("g", g))

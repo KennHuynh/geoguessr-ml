@@ -15,6 +15,27 @@ Pipeline: OSV-5M subset -> split by location -> K-means regions (classes) -> Res
 
 Start with `--max-images 20000`, then scale to 50-100k. Pipeline smoke test without data: `python scripts/make_fake_data.py`.
 
+## Improved recipe (accuracy)
+`pip install transformers` (in requirements.txt), then:
+```
+python train.py --image-root data/osv5m/extracted/train --csv data/osv5m/train.csv --max-images 100000 --k 250 \
+  --backbone streetclip --cache-features --head-epochs 30 --ft-epochs 3 --lr 1e-3 --ft-lr 1e-5 --batch-size 32 \
+  --geo-smoothing-km 150 --sched cosine --strong-aug --tta --select-by score --patience 4 --out runs/v2_streetclip_k250_100k
+```
+Compare with `runs/k250_100k` (same images, same split, same regions since `--max-images/--k/--seed` match).
+Compare on `median_km`, `geoguessr_score`, `within_*km` and `country_accuracy`; `refined_*` use the
+min-expected-distance guess. Every new flag is off by default, so the old commands above still give the old results.
+
+| flag | what it does |
+|---|---|
+| `--backbone streetclip/clip-l14/clip-b16` | CLIP ViT backbone instead of ResNet-50 (StreetCLIP is CLIP further trained for geolocation; CC-BY-NC) |
+| `--cache-features` | embed images once with the frozen backbone, train the head on cached vectors (reused across `--k`) |
+| `--geo-smoothing-km T` | haversine label smoothing: soft targets over regions ~ exp(-dist/T) |
+| `--sched cosine` | AdamW + warmup + cosine decay |
+| `--strong-aug` | wider crops, mild rotation/blur (still no flip) |
+| `--tta` | average predictions over 6 views at test time |
+| `--select-by score` | keep the checkpoint with the best val GeoGuessr score instead of val loss |
+
 ## Notes
 - K-means is fit on the training split only and run on 3-D unit vectors so longitude wrap-around doesn't break it.
 - No horizontal-flip augmentation on purpose (flipping swaps the driving side).
