@@ -20,12 +20,13 @@ def min_expected_distance_guess(probs, center_dist, topn=10):
 
 def geoguessr_score(d_km): return 5000 * np.exp(-np.asarray(d_km) / 1492.7)
 
-def report(y_true, y_pred, true_lat, true_lon, regions, region_country=None, true_country=None, guess=None):
+def report(y_true, y_pred, true_lat, true_lon, regions, region_country=None, true_country=None, guess=None, guess_latlon=None):
     """Classification metrics (accuracy, macro precision/recall/F1) + geographic distance metrics.
     `guess` (optional) = region whose centre is used as the location guess (default: y_pred)."""
     p, r, f1, _ = precision_recall_fscore_support(y_true, y_pred, average="macro", zero_division=0)
     g = y_pred if guess is None else guess
-    d = haversine_km(true_lat, true_lon, regions.center_lat[g], regions.center_lon[g])
+    glat, glon = guess_latlon if guess_latlon is not None else (regions.center_lat[g], regions.center_lon[g])
+    d = haversine_km(true_lat, true_lon, glat, glon)
     out = {"region_accuracy": accuracy_score(y_true, y_pred), "macro_precision": p, "macro_recall": r,
            "macro_f1": f1, "median_km": float(np.median(d)), "mean_km": float(d.mean()),
            "geoguessr_score": float(geoguessr_score(d).mean())}

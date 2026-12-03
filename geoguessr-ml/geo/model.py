@@ -33,7 +33,7 @@ def backbone_info(backbone):
     return (336 if backbone == "streetclip" else 224), CLIP_MEAN, CLIP_STD
 
 
-def build_model(k, head="mlp", pretrained=True, backbone="resnet50"):
+def build_model(k, head="mlp", pretrained=True, backbone="resnet50", hidden=512):
     """Pre-trained backbone + new classification head (softmax is inside the loss)."""
     if backbone == "resnet50":
         w = models.ResNet50_Weights.IMAGENET1K_V2 if pretrained else None
@@ -45,7 +45,7 @@ def build_model(k, head="mlp", pretrained=True, backbone="resnet50"):
     if head == "linear":   # == softmax (multi-class logistic) regression on frozen features
         fc = nn.Linear(n, k)
     else:                  # fully connected layers: ReLU + dropout
-        fc = nn.Sequential(nn.Linear(n, 512), nn.ReLU(), nn.Dropout(0.3), nn.Linear(512, k))
+        fc = nn.Sequential(nn.Linear(n, hidden), nn.ReLU(), nn.Dropout(0.3), nn.Linear(hidden, k))
     return nn.ModuleDict({"backbone": net, "head": fc})
 
 def forward(model, x): return model["head"](model["backbone"](x))
