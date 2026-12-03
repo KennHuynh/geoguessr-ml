@@ -1,0 +1,8 @@
+torch
+torchvision
+scikit-learn
+pandas
+pillow
+numpy
+huggingface_hub
+gradio
