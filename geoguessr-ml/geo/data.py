@@ -41,13 +41,19 @@ def make_transform(train, size=224, mean=MEAN, std=STD, strong=False):
                           T.ToTensor(), T.Normalize(mean, std)])
     return T.Compose([T.Resize((size, size)), T.ToTensor(), T.Normalize(mean, std)])
 
-def make_tta_transform(size=224, mean=MEAN, std=STD):
+class TTATransform:
     """Test-time augmentation: the full (squashed) image + 5 crops (corners + centre) at ~85% scale.
-    Returns a (6, 3, size, size) tensor; predictions are averaged over the views. No flips (driving side)."""
-    norm = T.Compose([T.ToTensor(), T.Normalize(mean, std)])
-    full, big = T.Resize((size, size)), T.Resize((int(size / 0.85), int(size / 0.85)))
-    five = T.FiveCrop(size)
-    return lambda im: torch.stack([norm(full(im))] + [norm(c) for c in five(big(im))])
+    Returns a (6, 3, size, size) tensor; predictions are averaged over the views. No flips (driving side).
+    A class (not a lambda) so DataLoader workers can pickle it on Windows / spawn-based multiprocessing."""
+    def __init__(self, size=224, mean=MEAN, std=STD):
+        self.norm = T.Compose([T.ToTensor(), T.Normalize(mean, std)])
+        self.full, self.big = T.Resize((size, size)), T.Resize((int(size / 0.85), int(size / 0.85)))
+        self.five = T.FiveCrop(size)
+    def __call__(self, im):
+        return torch.stack([self.norm(self.full(im))] + [self.norm(c) for c in self.five(self.big(im))])
+
+def make_tta_transform(size=224, mean=MEAN, std=STD):
+    return TTATransform(size, mean, std)
 
 class GeoDataset(Dataset):
     """Yields (image, region label, true lat, true lon). `tf` overrides the default transform."""
