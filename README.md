@@ -99,3 +99,4 @@ $env:USE_HUB_KERNELS="NO"; $env:HF_HUB_OFFLINE="1"          # Windows PowerShell
 - Train/val/test are split by 1-degree map tile, so photos of the same place never land in both train and test.
 - No horizontal-flip augmentation: flipping swaps the side of the road people drive on, which is a strong clue.
 - StreetCLIP weights are CC-BY-NC; OSV-5M has its own license on Hugging Face.
+- I used Claude Code as a coding assistant on this project. It helped with switching the backbone to StreetCLIP, the accuracy experiments, and writing this README. I directed the work, ran training on my own GPU, and reviewed the results.
