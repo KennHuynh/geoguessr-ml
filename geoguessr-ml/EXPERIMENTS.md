@@ -1,4 +1,6 @@
-# GeoGuessr-style geolocation (CS4210 project)
+# Experiment log
+
+Detailed notes on every training round, all flags, and results. For setup and the quick start, see the [main README](../README.md).
 
 Pipeline: OSV-5M subset -> split by location -> K-means regions (classes) -> ResNet-50
 (feature extraction, then fine-tuning) -> accuracy/F1/confusion matrix + distance metrics.
@@ -73,4 +75,3 @@ More shards: `python scripts/download_subset.py --out data/osv5m_extra --train-s
 ## Notes
 - K-means is fit on the training split only and run on 3-D unit vectors so longitude wrap-around doesn't break it.
 - No horizontal-flip augmentation on purpose (flipping swaps the driving side).
-- Not done yet: Grad-CAM, Gradio app + game mode, feature caching, augmentation on/off flag.
