@@ -1,9 +1,13 @@
+# Install PyTorch first with the CUDA build for your GPU (https://pytorch.org), then: pip install -r requirements.txt
+# Developed with Python 3, torch 2.x and transformers 5.x
 torch
 torchvision
-scikit-learn
+numpy
 pandas
 pillow
-numpy
+scikit-learn
 huggingface_hub
-gradio
 transformers
+gradio
+plotly
+matplotlib
