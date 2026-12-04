@@ -15,7 +15,9 @@ score_of = lambda d: int(round(5000 * math.exp(-d / SCALE_KM)))
 
 
 def world_map(markers=(), lines=()):
-    fig = go.Figure()
+    # Always start with an (invisible) geo trace: a figure with no traces is drawn by plotly.js as empty
+    # x/y axes, ignoring the geo layout, which is what the game's map showed before a pin was placed.
+    fig = go.Figure(go.Scattergeo(lat=[], lon=[], mode="markers", showlegend=False, hoverinfo="skip"))
     for a, b, color in lines:
         fig.add_trace(go.Scattergeo(lat=[a[0], b[0]], lon=[a[1], b[1]], mode="lines",
                                     line=dict(width=1.5, color=color), showlegend=False, hoverinfo="skip"))
