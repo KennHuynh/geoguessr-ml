@@ -168,12 +168,15 @@ def build(run):
         return s, fig, txt, board(s)
 
     with gr.Blocks(title="GeoGuessr-style geolocation") as demo:
-        gr.Markdown(f"# GeoGuessr-style image geolocation\nResNet-50 transfer-learning model, {k} K-means regions "
+        model_name = ("ResNet-50 transfer-learning model" if backbone == "resnet50"
+                      else f"Frozen {' + '.join(M.parts(backbone))} features + MLP head")
+        gr.Markdown(f"# GeoGuessr-style image geolocation\n{model_name}, {k:,} K-means regions "
                     f"(`{run}`). The model never saw the photos used in the game (held-out test split).")
         with gr.Tab("Predict + Grad-CAM"):
             with gr.Row():
                 inp = gr.Image(type="pil", label="Street-level photo")
-                cam_out = gr.Image(label="Grad-CAM: where the CNN looked for the chosen guess")
+                cam_out = gr.Image(label="Grad-CAM: where the CNN looked for the chosen guess" if backbone == "resnet50"
+                                   else "Grad-CAM (only for ResNet-50 runs)")
             with gr.Row():
                 rank = gr.Slider(1, 5, value=1, step=1, label="Explain guess #")
                 loc_btn = gr.Button("Locate", variant="primary"); rnd_btn = gr.Button("Random test photo")
