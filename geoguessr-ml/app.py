@@ -33,6 +33,36 @@ def world_map(markers=(), lines=()):
     return fig
 
 
+# Click-to-place for the game map. gr.Plot has no click event, so this runs in the browser: it turns a click on
+# the map into lat/lon with the map's own projection and moves the Latitude/Longitude sliders there, which
+# updates the pin through the sliders' normal change events. "Lock in guess" then scores that pin.
+CLICK_JS = """
+() => {
+  if (window.__guessMapClick) return; window.__guessMapClick = true;
+  const setSlider = (id, v) => {
+    const el = document.querySelector('#' + id + ' input[type=number]') || document.querySelector('#' + id + ' input');
+    if (!el) return;
+    el.value = v;
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+  };
+  document.addEventListener('click', (e) => {
+    const box = e.target.closest('#guess-map'); if (!box) return;
+    const gd = box.querySelector('.js-plotly-plot');
+    const geo = gd && gd._fullLayout && gd._fullLayout.geo && gd._fullLayout.geo._subplot;
+    if (!geo) return;
+    const r = gd.getBoundingClientRect(), xy = [e.clientX - r.left, e.clientY - r.top];
+    const ll = geo.projection.invert(xy);
+    if (!ll || !isFinite(ll[0]) || !isFinite(ll[1])) return;
+    const back = geo.projection(ll);   // off the globe, invert() gives a point that doesn't map back to the click
+    if (!back || Math.hypot(back[0] - xy[0], back[1] - xy[1]) > 2) return;
+    const snap = (v, lim) => Math.max(-lim, Math.min(lim, Math.round(v * 2) / 2));
+    setSlider('guess-lat', snap(ll[1], 90)); setSlider('guess-lon', snap(ll[0], 180));
+  });
+}
+"""
+
+
 def build(run):
     run = Path(run)
     res = json.load(open(run / "results.json")); args = res["args"]
@@ -114,7 +144,7 @@ def build(run):
 
     def new_round(s):
         s = dict(s); s["idx"] = random.randrange(len(te)); s["revealed"] = False
-        return s, Image.open(te.path[s["idx"]]).convert("RGB"), world_map(), "Place your pin with the sliders, then lock in.", board(s)
+        return s, Image.open(te.path[s["idx"]]).convert("RGB"), world_map(), "Click the map (or use the sliders) to place your pin, then lock in.", board(s)
 
     def preview(lat, lon, s):
         if s["idx"] is None or s["revealed"]:
@@ -160,15 +190,16 @@ def build(run):
             with gr.Row():
                 photo = gr.Image(label="Where is this?", interactive=False)
                 with gr.Column():
-                    lat = gr.Slider(-90, 90, value=0, step=0.5, label="Latitude")
-                    lon = gr.Slider(-180, 180, value=0, step=0.5, label="Longitude")
+                    lat = gr.Slider(-90, 90, value=0, step=0.5, label="Latitude", elem_id="guess-lat")
+                    lon = gr.Slider(-180, 180, value=0, step=0.5, label="Longitude", elem_id="guess-lon")
                     with gr.Row():
                         new_btn = gr.Button("New round", variant="primary"); lock_btn = gr.Button("Lock in guess")
                     result = gr.Markdown("Click **New round** to start."); score = gr.Markdown(board(fresh()))
-            gmap = gr.Plot(value=world_map(), label="Guess map")
+            gmap = gr.Plot(value=world_map(), label="Guess map (click to place your pin)", elem_id="guess-map")
             new_btn.click(new_round, state, [state, photo, gmap, result, score])
             lat.change(preview, [lat, lon, state], gmap); lon.change(preview, [lat, lon, state], gmap)
             lock_btn.click(lock_in, [lat, lon, state], [state, gmap, result, score])
+        demo.load(None, None, None, js=CLICK_JS)
     return demo, dict(predict=predict, new_round=new_round, lock_in=lock_in, preview=preview, fresh=fresh, te=te)
 
 
